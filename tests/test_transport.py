@@ -139,3 +139,44 @@ def test_usage_namespace():
     assert (usage.prompt_tokens, usage.completion_tokens, usage.total_tokens) == (10, 4, 14)
     assert usage.prompt_tokens_details.cached_tokens == 3
     assert usage.completion_tokens_details.reasoning_tokens == 2
+
+
+def test_provider_messages_reasoning_replay():
+    wire = transport.provider_messages(
+        [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "x", "reasoning": "think"},
+        ],
+        "deepseek/deepseek-v4-flash",
+    )
+    assert wire[1]["reasoning_content"] == "think"
+    assert "reasoning" not in wire[1]
+    assert "reasoning_details" not in wire[1]
+
+
+def test_provider_messages_placeholder_when_missing():
+    wire = transport.provider_messages(
+        [{"role": "assistant", "content": None, "tool_calls": []}],
+        "zai-org/GLM-5.3",
+    )
+    assert wire[0]["reasoning_content"] == transport.PLACEHOLDER_REASONING
+
+
+def test_openai_usage_namespace():
+    usage = transport.openai_usage_namespace(
+        {
+            "prompt_tokens": 10,
+            "completion_tokens": 4,
+            "total_tokens": 14,
+            "prompt_tokens_details": {"cached_tokens": 3},
+            "completion_tokens_details": {"reasoning_tokens": 2},
+        }
+    )
+    assert (usage.prompt_tokens, usage.completion_tokens, usage.total_tokens) == (10, 4, 14)
+    assert usage.prompt_tokens_details.cached_tokens == 3
+    assert usage.completion_tokens_details.reasoning_tokens == 2
+
+
+def test_openai_tools_passthrough():
+    tool = {"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}}
+    assert transport.openai_tools([tool]) == [tool]

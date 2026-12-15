@@ -1,7 +1,8 @@
 # commandcode-http
 
-Use a Command Code subscription (including the **Go plan**) as a normal
-Hermes model provider — no ACP subprocess, no coding-agent harness.
+Use a Command Code subscription as a normal Hermes model provider through the
+**Provider API** (`/provider/v1/chat/completions`), with the legacy
+`/v1/generate` gateway as a fallback.
 
 ## Why this exists
 
@@ -10,10 +11,19 @@ for some prompts but stalls on most real tasks: the agent uses its own tools,
 asks questions, or ends its turn, and a `<tool_call>` steering prompt cannot
 make a coding agent behave like a stateless chat model.
 
-Go-plan accounts cannot reach `/provider/v1` (HTTP 403 `upgrade_required`).
-The CLI's own `POST /v1/generate` gateway still works, and it speaks ordinary
-SSE chat completions with native tool calls. This plugin exposes that wire as
-a Hermes provider, so Hermes owns the tool loop, approvals and streaming.
+This provider calls the API directly, so Hermes owns the tool loop, approvals
+and streaming.
+
+## Plan requirements
+
+- **GOAT / Pro / Max:** Provider API access is included for the models your
+  plan covers. This provider uses it first.
+- **Go ($1 plan):** Command Code now restricts Go to the official harnesses
+  (CLI, desktop app, VS Code extension). Direct API calls are refused with a
+  `403` explaining that only the harness may be used. Use `commandcode-acp`
+  instead on Go.
+- Model coverage is still plan-dependent. Claude models are Pro+ / extra usage;
+  `403 MODEL_NOT_IN_PLAN` is reported with that message.
 
 ## Install
 
@@ -23,7 +33,9 @@ The provider is discovered from a Hermes profile's plugin directory:
 ~/.hermes/profiles/<profile>/plugins/model-providers/commandcode-http/
 ```
 
-Copy this directory there (the default home is `~/.hermes/plugins/...`).
+Copy this directory there (the default home is `~/.hermes/plugins/...`). A
+running Hermes process picks it up on the next provider lookup; no restart is
+required.
 
 ## Authentication
 
@@ -48,44 +60,34 @@ Or pick it interactively with `/model` (provider `commandcode`). The model list
 is fetched live from `/provider/v1/models`; the curated fallback list is used
 when that request fails.
 
-## Models
+## Transport selection
 
-- IDs are **case-sensitive** on this gateway: `zai-org/GLM-5.3`,
-  `Qwen/Qwen3.8-Flash`, `moonshotai/Kimi-K3.1-Pro`, `deepseek/deepseek-v4-flash`.
-- Model availability depends on your plan. The catalog endpoint is not
-  plan-filtered, so a model outside your plan fails at request time, e.g.
-  `403 MODEL_NOT_IN_PLAN`. Hermes surfaces the provider message and falls back
-  if a fallback provider is configured.
-- Reasoning models are supported. `--reasoning <level>` is forwarded as
-  `reasoning_effort`; prior-turn reasoning is replayed in the gateway's
-  `{type: "reasoning", text}` shape (with the documented placeholder when an
-  earlier turn has none).
-
-## How it works
-
-`POST https://api.commandcode.ai/v1/generate` with:
+The client tries the Provider API first:
 
 ```
-Authorization: Bearer <key>
-Content-Type: application/json
-Accept: text/event-stream
-x-command-code-version: <installed CLI version>   # or COMMANDCODE_CLI_VERSION
-x-cmd-zdr: 1                                       # only when CMD_ZDR=1
+POST https://api.commandcode.ai/provider/v1/chat/completions
 ```
 
-The request body carries the required `config` (working directory, date,
-environment, git fields), `params` with messages/tools/system/max_tokens, and
-always `stream: true`. The client parses the SSE stream and translates it into
-the OpenAI client shape Hermes consumes:
+This is the standard OpenAI chat-completions dialect: OpenAI-shaped messages,
+tools, SSE `data:` chunks, `reasoning_content` deltas, and a usage chunk.
 
-- `text-delta` → `delta.content`
-- `reasoning-*` → `delta.reasoning_content`
-- `tool-input-*` / `tool-call` → `delta.tool_calls`
-- `finish-step` / `finish` → finish reason + usage
-- `abort` → completed turn
-- body closes with no terminal → retryable truncation error
+It falls back to the legacy gateway when the Provider API is unavailable for
+the account:
 
-`stream=False` callers are served by draining the same stream and assembling a
+```
+POST https://api.commandcode.ai/v1/generate
+```
+
+Fallback triggers on `403 upgrade_required` / "Provider API" refusals and on a
+`404` for the newer endpoint. Once a fallback happens, the client stays on the
+legacy route for that session. `403 MODEL_NOT_IN_PLAN` is not a transport
+problem and is surfaced as-is.
+
+The legacy path sends the CLI-style body (required `config`, `params`, always
+`stream: true`) and translates its `text-delta` / `reasoning-*` /
+`tool-input-*` / `tool-call` / `finish` events into the same OpenAI facade.
+
+`stream=False` callers are served by draining the stream and assembling a
 single completion with real token usage.
 
 ## Environment
@@ -94,13 +96,23 @@ single completion with real token usage.
 | --- | --- |
 | `COMMANDCODE_API_KEY` | Credential (wins over the auth files). |
 | `COMMANDCODE_API_BASE` | Override the API root (default `https://api.commandcode.ai`). |
-| `COMMANDCODE_CLI_VERSION` | Override the `x-command-code-version` value. |
+| `COMMANDCODE_CLI_VERSION` | Override `x-command-code-version` (legacy path). |
+| `COMMANDCODE_FORCE_LEGACY` | `1` skips the Provider API and uses `/v1/generate`. |
 | `CMD_ZDR` | `1` opts into zero data retention (`x-cmd-zdr: 1`). |
+
+## Models and reasoning
+
+- IDs are **case-sensitive**: `zai-org/GLM-5.3`, `Qwen/Qwen3.8-Flash`,
+  `moonshotai/Kimi-K3.1-Pro`, `deepseek/deepseek-v4-flash`.
+- `--reasoning <level>` is forwarded as `reasoning_effort`.
+- Prior-turn reasoning is replayed as `reasoning_content` on the Provider API
+  and as `{type: "reasoning", text}` on the legacy gateway. A missing value on
+  a reasoning-capable model gets a placeholder rather than being dropped.
 
 ## Files
 
 - `__init__.py` — provider profile, auth ladder, model discovery, error hook.
-- `transport.py` — HTTP/SSE client and OpenAI-facade translation.
+- `transport.py` — Provider API + legacy clients and the OpenAI facade.
 - `tests/test_transport.py` — conversion/SSE/usage tests (no network).
 
 Run the tests without pytest:
@@ -120,4 +132,5 @@ EOF
 
 - This is an unofficial, community integration and is not affiliated with
   Command Code.
-- `commandcode-acp` is unchanged and remains available as a separate provider.
+- `commandcode-acp` is unchanged and remains available as a separate provider
+  (and is the supported route on the Go plan).

@@ -304,6 +304,90 @@ def zero_usage() -> Any:
     )
 
 
+def openai_usage_namespace(usage: Any) -> Any:
+    if not isinstance(usage, dict):
+        return None
+    prompt_details = usage.get("prompt_tokens_details") or {}
+    completion_details = usage.get("completion_tokens_details") or {}
+    return SimpleNamespace(
+        prompt_tokens=int(usage.get("prompt_tokens") or 0),
+        completion_tokens=int(usage.get("completion_tokens") or 0),
+        total_tokens=int(usage.get("total_tokens") or 0),
+        prompt_tokens_details=SimpleNamespace(
+            cached_tokens=int(prompt_details.get("cached_tokens") or 0)
+        ),
+        completion_tokens_details=SimpleNamespace(
+            reasoning_tokens=int(completion_details.get("reasoning_tokens") or 0)
+        ),
+    )
+
+
+def provider_messages(messages: Iterable[Any], model: str) -> list[dict[str, Any]]:
+    wire: list[dict[str, Any]] = []
+    for message in messages or []:
+        if not isinstance(message, dict):
+            continue
+        entry = dict(message)
+        if str(entry.get("role") or "").lower() == "assistant":
+            reasoning = entry.get("reasoning_content") or entry.get("reasoning")
+            if isinstance(reasoning, str) and reasoning.strip():
+                entry["reasoning_content"] = reasoning
+            elif _is_reasoning_model(model):
+                entry["reasoning_content"] = PLACEHOLDER_REASONING
+            entry.pop("reasoning", None)
+            entry.pop("reasoning_details", None)
+        wire.append(entry)
+    return wire
+
+
+def openai_tools(tools: Any) -> list[dict[str, Any]]:
+    wire: list[dict[str, Any]] = []
+    for tool in tools or []:
+        if not isinstance(tool, dict):
+            continue
+        if "function" in tool or str(tool.get("type") or "") == "function":
+            wire.append(tool)
+            continue
+        name = tool.get("name")
+        if isinstance(name, str) and name:
+            wire.append(
+                {
+                    "type": "function",
+                    "function": {
+                        "name": name,
+                        "description": str(tool.get("description") or ""),
+                        "parameters": tool.get("input_schema")
+                        or tool.get("parameters")
+                        or {"type": "object", "properties": {}},
+                    },
+                }
+            )
+    return wire
+
+
+def openai_tool_deltas(raw: Any) -> list[Any] | None:
+    deltas: list[Any] = []
+    for item in raw or []:
+        if not isinstance(item, dict):
+            continue
+        function = item.get("function") or {}
+        try:
+            index = int(item.get("index") or 0)
+        except Exception:
+            index = 0
+        deltas.append(
+            SimpleNamespace(
+                index=index,
+                id=item.get("id"),
+                type=item.get("type") or "function",
+                function=SimpleNamespace(
+                    name=function.get("name"), arguments=function.get("arguments")
+                ),
+            )
+        )
+    return deltas or None
+
+
 def iter_sse_events(lines: Iterable[str]) -> Iterator[dict[str, Any]]:
     for line in lines:
         text = str(line or "").strip()
@@ -383,6 +467,7 @@ class CommandCodeClient:
         self._default_headers = dict(default_headers or {})
         self._timeout = _client_timeout(timeout)
         self.is_closed = False
+        self._legacy_only = os.getenv("COMMANDCODE_FORCE_LEGACY") == "1"
         self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
         self._http = http_client or httpx.Client(timeout=self._timeout)
 
@@ -444,6 +529,36 @@ class CommandCodeClient:
             "params": params,
         }
 
+    def _provider_body(
+        self,
+        *,
+        model: str,
+        messages: Any,
+        tools: Any,
+        tool_choice: Any,
+        temperature: Optional[float],
+        max_tokens: Optional[int],
+        reasoning_effort: Optional[str],
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "model": model,
+            "messages": provider_messages(messages or [], model),
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        }
+        wire_tools = openai_tools(tools)
+        if wire_tools:
+            body["tools"] = wire_tools
+        if tool_choice not in (None, ""):
+            body["tool_choice"] = tool_choice
+        if temperature is not None:
+            body["temperature"] = temperature
+        if max_tokens:
+            body["max_tokens"] = int(max_tokens)
+        if isinstance(reasoning_effort, str) and reasoning_effort.strip():
+            body["reasoning_effort"] = reasoning_effort.strip()
+        return body
+
     def _http_error(self, response: httpx.Response, raw: str) -> CommandCodeError:
         try:
             body = json.loads(raw)
@@ -484,19 +599,140 @@ class CommandCodeClient:
         model = model or "deepseek/deepseek-v4-flash"
         extra = extra_body if isinstance(extra_body, dict) else {}
         effort = reasoning_effort or extra.get("reasoning_effort")
-        body = self._body(
+        budget = max_tokens or max_completion_tokens or extra.get("max_output_tokens")
+        provider_body = self._provider_body(
+            model=model,
+            messages=messages,
+            tools=tools,
+            tool_choice=tool_choice,
+            temperature=temperature,
+            max_tokens=budget,
+            reasoning_effort=effort if isinstance(effort, str) else None,
+        )
+        legacy_body = self._body(
             model=model,
             messages=messages,
             tools=tools,
             temperature=temperature,
-            max_tokens=max_tokens or max_completion_tokens or extra.get("max_output_tokens"),
+            max_tokens=budget,
             reasoning_effort=effort if isinstance(effort, str) else None,
         )
         if stream:
-            return self._stream(model, body, timeout)
-        return self._complete(model, body, timeout)
+            return self._stream(model, provider_body, legacy_body, timeout)
+        return self._complete(model, provider_body, legacy_body, timeout)
 
-    def _iter_stream(
+    @staticmethod
+    def _fallback_allowed(exc: CommandCodeError) -> bool:
+        if exc.status_code == 404:
+            return True
+        if exc.status_code != 403:
+            return False
+        detail = f"{exc} {json.dumps(exc.body or {})}".lower()
+        return any(
+            marker in detail
+            for marker in (
+                "upgrade_required",
+                "provider api",
+                "command code harness",
+                "not allowed",
+            )
+        )
+
+    def _stream(
+        self,
+        model: str,
+        provider_body: dict[str, Any],
+        legacy_body: dict[str, Any],
+        timeout: Any = None,
+    ) -> Iterator[SimpleNamespace]:
+        if not self._legacy_only:
+            emitted = False
+            try:
+                for chunk in self._iter_stream_provider(model, provider_body, timeout):
+                    emitted = True
+                    yield chunk
+                return
+            except CommandCodeError as exc:
+                if emitted or not self._fallback_allowed(exc):
+                    raise
+                self._legacy_only = True
+        yield from self._iter_stream_legacy(model, legacy_body, timeout)
+
+    def _iter_stream_provider(
+        self, model: str, body: dict[str, Any], timeout: Any = None
+    ) -> Iterator[SimpleNamespace]:
+        url = f"{self._root}/provider/v1/chat/completions"
+        request_timeout = _client_timeout(timeout) if timeout is not None else self._timeout
+        try:
+            with self._http.stream(
+                "POST", url, json=body, headers=self._headers(), timeout=request_timeout
+            ) as response:
+                if response.status_code >= 400:
+                    raw = response.read().decode("utf-8", errors="replace")
+                    raise self._http_error(response, raw)
+                usage: Any = None
+                finish: Optional[str] = None
+                for event in iter_sse_events(response.iter_lines()):
+                    error = event.get("error")
+                    if isinstance(error, dict) and not event.get("choices"):
+                        status = error.get("status") or error.get("statusCode")
+                        raise CommandCodeError(
+                            str(error.get("message") or error.get("code") or "stream error"),
+                            status_code=status if isinstance(status, int) else None,
+                            body={"error": error},
+                            raw_text=json.dumps(event),
+                        )
+                    if isinstance(event.get("usage"), dict):
+                        usage = event["usage"]
+                    choices = event.get("choices") or []
+                    if not choices:
+                        continue
+                    choice = choices[0] if isinstance(choices[0], dict) else {}
+                    delta = choice.get("delta") or {}
+                    raw_finish = choice.get("finish_reason")
+                    if raw_finish:
+                        finish = map_finish_reason(raw_finish)
+                    content = delta.get("content")
+                    reasoning = delta.get("reasoning_content") or delta.get("reasoning")
+                    tool_calls = openai_tool_deltas(delta.get("tool_calls"))
+                    if not (content or reasoning or tool_calls or raw_finish):
+                        continue
+                    yield SimpleNamespace(
+                        id=event.get("id"),
+                        model=event.get("model") or model,
+                        choices=[
+                            SimpleNamespace(
+                                index=int(choice.get("index") or 0),
+                                delta=SimpleNamespace(
+                                    role="assistant",
+                                    content=content or None,
+                                    reasoning_content=reasoning or None,
+                                    reasoning=reasoning or None,
+                                    tool_calls=tool_calls,
+                                ),
+                                finish_reason=map_finish_reason(raw_finish) if raw_finish else None,
+                            )
+                        ],
+                        usage=None,
+                    )
+                if finish is not None or usage is not None:
+                    yield SimpleNamespace(
+                        choices=[], model=model, usage=openai_usage_namespace(usage)
+                    )
+                    return
+                raise CommandCodeError(
+                    "Command Code stream ended without a terminal event.",
+                    status_code=502,
+                    body={"error": {"message": "truncated stream", "code": "truncated_stream"}},
+                )
+        except httpx.HTTPError as exc:
+            raise CommandCodeError(
+                f"Command Code request failed: {exc}",
+                status_code=503,
+                body={"error": {"message": str(exc), "code": "transport_error"}},
+            ) from exc
+
+    def _iter_stream_legacy(
         self, model: str, body: dict[str, Any], timeout: Any = None
     ) -> Iterator[SimpleNamespace]:
         url = f"{self._root}/v1/generate"
@@ -622,16 +858,19 @@ class CommandCodeClient:
                 body={"error": {"message": str(exc), "code": "transport_error"}},
             ) from exc
 
-    def _stream(self, model: str, body: dict[str, Any], timeout: Any = None) -> Iterator[SimpleNamespace]:
-        yield from self._iter_stream(model, body, timeout)
-
-    def _complete(self, model: str, body: dict[str, Any], timeout: Any = None) -> Any:
+    def _complete(
+        self,
+        model: str,
+        provider_body: dict[str, Any],
+        legacy_body: dict[str, Any],
+        timeout: Any = None,
+    ) -> Any:
         content: list[str] = []
         reasoning: list[str] = []
         tool_calls: dict[int, dict[str, str]] = {}
         finish: Optional[str] = None
         usage: Any = None
-        for chunk in self._iter_stream(model, body, timeout):
+        for chunk in self._stream(model, provider_body, legacy_body, timeout):
             if not getattr(chunk, "choices", None):
                 usage = getattr(chunk, "usage", None) or usage
                 continue
@@ -646,12 +885,17 @@ class CommandCodeClient:
             if text_reasoning:
                 reasoning.append(text_reasoning)
             for call in getattr(delta, "tool_calls", None) or []:
-                function = call.function
-                tool_calls[int(call.index)] = {
-                    "id": str(call.id or ""),
-                    "name": str(function.name or ""),
-                    "arguments": str(function.arguments or "{}"),
-                }
+                entry = tool_calls.setdefault(
+                    int(call.index), {"id": "", "name": "", "arguments": ""}
+                )
+                if getattr(call, "id", None):
+                    entry["id"] = str(call.id)
+                function = getattr(call, "function", None)
+                if function is not None:
+                    if getattr(function, "name", None):
+                        entry["name"] = str(function.name)
+                    if getattr(function, "arguments", None):
+                        entry["arguments"] += str(function.arguments)
 
         message = SimpleNamespace(
             content="".join(content) or None,

@@ -112,6 +112,11 @@ def _classify_api_error(
         or ("available in" in detail and "plans" in detail)
     ):
         return {"reason": "model_entitlement", "should_fallback": True}
+    if status_code == 403 and any(
+        marker in detail
+        for marker in ("command code harness", "provider api requests", "upgrade_required")
+    ):
+        return {"reason": "provider_policy_blocked", "retryable": False, "should_fallback": True}
     if status_code in (400, 404) and (
         "not recognized" in detail or "model_not_found" in detail
     ):
@@ -191,8 +196,8 @@ register_provider(
     CommandCodeHTTPProfile(
         name="commandcode",
         aliases=("commandcode-go", "cmd-go", "commandcode-http"),
-        display_name="Command Code (Go plan, HTTP)",
-        description="Command Code subscription over the legacy HTTP gateway (works on the Go plan)",
+        display_name="Command Code (Provider API)",
+        description="Command Code subscription over the Provider API, with the legacy gateway fallback",
         api_mode="chat_completions",
         auth_type="api_key",
         env_vars=("COMMANDCODE_API_KEY",),
